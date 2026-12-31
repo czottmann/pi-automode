@@ -529,24 +529,25 @@ function extractAssistantText(message: AssistantMessage, trim = true): string {
   return trim ? text.trim() : text;
 }
 
-/** Parse one exact detailed-stage decision tool call; any shape drift fails closed. */
-export function parseClassifierDecision(
-  message: AssistantMessage,
-): ClassificationDecision | undefined {
-  const toolCalls = message.content.filter((block) => block.type === "toolCall");
-  if (toolCalls.length !== 1) return undefined;
-  if (message.content.some((block) => block.type === "text" && block.text.trim() !== "")) {
-    return undefined;
-  }
+/**
+ * Visible fast-stage answer. Reasoning content blocks are not text, so they
+ * are ignored. `<think>` tags in the remaining text are removed before the
+ * surrounding whitespace is trimmed.
+ */
+function visibleFastClassifierText(message: AssistantMessage): string {
+  return extractAssistantText(message, false)
+    .replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "")
+    .trim();
+}
 
-  const toolCall = toolCalls[0];
-  if (toolCall?.name !== CLASSIFIER_DECISION_TOOL_NAME) return undefined;
-  const rawArguments: unknown = toolCall.arguments;
-  if (!rawArguments || typeof rawArguments !== "object" || Array.isArray(rawArguments)) {
-    return undefined;
-  }
+function isReasoningContentBlock(block: { type: string }): boolean {
+  return block.type === "thinking" || block.type === "reasoning";
+}
 
-  const arguments_ = rawArguments as Record<string, unknown>;
+/** Shared decision, tier, and reason checks. Any field drift fails closed. */
+function parseDecisionRecord(value: unknown): ClassificationDecision | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const arguments_ = value as Record<string, unknown>;
   const keys = Object.keys(arguments_).sort();
   if (keys.join(",") !== "decision,reason,tier") return undefined;
   if (arguments_.decision !== "allow" && arguments_.decision !== "block") {
@@ -573,6 +574,50 @@ export function parseClassifierDecision(
     tier,
     reason: arguments_.reason,
   };
+}
+
+/** Parse one exact detailed-stage decision tool call; any shape drift fails closed. */
+export function parseClassifierDecision(
+  message: AssistantMessage,
+): ClassificationDecision | undefined {
+  const toolCalls = message.content.filter((block) => block.type === "toolCall");
+  if (toolCalls.length !== 1) return undefined;
+  if (message.content.some((block) => block.type === "text" && block.text.trim() !== "")) {
+    return undefined;
+  }
+
+  const toolCall = toolCalls[0];
+  if (toolCall?.name !== CLASSIFIER_DECISION_TOOL_NAME) return undefined;
+  return parseDecisionRecord(toolCall.arguments);
+}
+
+/**
+ * Parse a normal text stop: one JSON object and nothing else, using the same
+ * field rules as `parseClassifierDecision`.
+ */
+export function parseClassifierTextDecision(
+  text: string,
+): ClassificationDecision | undefined {
+  const trimmed = text.trim();
+  if (trimmed === "") return undefined;
+  try {
+    return parseDecisionRecord(JSON.parse(trimmed));
+  } catch {
+    return undefined;
+  }
+}
+
+function parseDetailedDecision(
+  response: AssistantMessage,
+): ClassificationDecision | undefined {
+  if (response.stopReason === "toolUse") return parseClassifierDecision(response);
+  if (response.stopReason !== "stop") return undefined;
+  if (response.content.some((block) => (
+    block.type !== "text" && !isReasoningContentBlock(block)
+  ))) {
+    return undefined;
+  }
+  return parseClassifierTextDecision(extractAssistantText(response));
 }
 
 function stageMessage(text: string): UserMessage {
@@ -652,8 +697,9 @@ function classifierFailure(
 }
 
 /**
- * Call the detailed classifier and parse its decision tool call. Invalid or
- * truncated output is retried. Provider errors and exhausted retries fail closed.
+ * Call the detailed classifier and parse its decision. A toolUse stop must be
+ * one classifier_decision call. A normal text stop must be one JSON object.
+ * Invalid or truncated output is retried. Provider errors and exhausted retries fail closed.
  */
 export async function classifyWithRetry(
   completeFn: ClassifierCompletionFn,
@@ -715,9 +761,7 @@ export async function classifyWithRetry(
     }
     const durationMs = Date.now() - started;
     const failure = classifierFailure(response, "Classifier", true, true);
-    const decision = response.stopReason === "toolUse"
-      ? parseClassifierDecision(response)
-      : undefined;
+    const decision = parseDetailedDecision(response);
     onAttempt?.(
       responseAttempt(stage, attempt + 1, response, durationMs, decision, false),
     );
@@ -813,7 +857,7 @@ export async function classifyInStages(
     };
   }
 
-  const fastText = extractAssistantText(fastResponse, false).trim();
+  const fastText = visibleFastClassifierText(fastResponse);
   const failure = classifierFailure(fastResponse, "Fast classifier");
   options.onAttempt?.(
     responseAttempt(

@@ -166,7 +166,9 @@ export const CLASSIFIER_FAST_INSTRUCTION =
 export const CLASSIFIER_DECISION_TOOL_NAME = "classifier_decision";
 
 export const CLASSIFIER_DETAILED_INSTRUCTION =
-  `Call classifier_decision exactly once with your final decision. Do not return JSON as text, prose, Markdown, code fences, or any other visible text.
+  `Call classifier_decision exactly once with your final decision and no other visible text.
+If you cannot call tools, return only one JSON object and nothing else, with exactly the keys decision, reason, and tier.
+Do not add prose, Markdown, or code fences.
 Valid decision/tier combinations:
 - allow: allow, explicit_intent, or none
 - block: hard_deny, soft_deny, or none

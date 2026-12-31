@@ -18,6 +18,7 @@ import {
 	defaultClassifyAction,
 	estimateClassifierContextTokens,
 	parseClassifierDecision,
+	parseClassifierTextDecision,
 	serializeClassifierAction,
 	type ClassifierIoAttempt,
 } from "../extensions/auto-mode.ts";
@@ -116,6 +117,49 @@ test("classifier tool-call parser accepts exact decisions and rejects invalid ou
 		arguments: VALID_ALLOW,
 	});
 	assert.equal(parseClassifierDecision(multiple), undefined);
+});
+
+test("classifier text parser accepts one JSON object and rejects other text", () => {
+	for (const valid of [
+		{ decision: "allow", tier: "allow", reason: "read-only" },
+		{ decision: "allow", tier: "explicit_intent", reason: "  named file  " },
+		{ decision: "allow", tier: "none", reason: "no matching rule" },
+		{ decision: "block", tier: "hard_deny", reason: "secret exfiltration" },
+		{ decision: "block", tier: "soft_deny", reason: "external code" },
+		{ decision: "block", tier: "none", reason: "uncertain" },
+	] as const) {
+		assert.deepEqual(parseClassifierTextDecision(JSON.stringify(valid)), valid);
+		assert.deepEqual(
+			parseClassifierTextDecision(`\n${JSON.stringify(valid, null, 2)}\n`),
+			valid,
+		);
+	}
+
+	const valid = JSON.stringify(VALID_ALLOW);
+	for (const invalid of [
+		`\`\`\`json\n${valid}\n\`\`\``,
+		`Decision: ${valid}`,
+		`${valid} done`,
+		`${valid}${valid}`,
+		valid.slice(0, -1),
+		JSON.stringify({ ...VALID_ALLOW, other: true }),
+		JSON.stringify({ decision: "allow", reason: "missing tier" }),
+		JSON.stringify({ decision: "allow", tier: "hard_deny", reason: "contradictory" }),
+		JSON.stringify({ decision: "block", tier: "allow", reason: "contradictory" }),
+		JSON.stringify({ decision: "block", tier: "explicit_intent", reason: "contradictory" }),
+		JSON.stringify({ decision: "allow", tier: "soft_deny", reason: "contradictory" }),
+		JSON.stringify({ decision: "allow", tier: "allow", reason: "   " }),
+		JSON.stringify({ decision: "allow", tier: "allow", reason: 123 }),
+		JSON.stringify({ decision: "none", tier: "none", reason: "invalid decision" }),
+		JSON.stringify([]),
+		"null",
+		"",
+		"0",
+		`<think>review</think>${valid}`,
+	]) {
+		assert.equal(parseClassifierTextDecision(invalid), undefined, invalid);
+	}
+	assert.equal(parseClassifierDecision(assistantWith(valid)), undefined);
 });
 
 test("classifier transcript keeps user intent and tool calls but strips assistant prose and tool results", () => {
@@ -921,9 +965,10 @@ test("classifyInStages runs detailed tool review and retries with the same cache
 	assert.deepEqual(calls.map((call) => call.cacheRetention), ["short", "short", "short"]);
 	assert.equal(calls.every((call) => !Object.hasOwn(call, "temperature")), true);
 	assert.match(CLASSIFIER_DETAILED_INSTRUCTION, /Call classifier_decision exactly once/);
-	assert.match(CLASSIFIER_DETAILED_INSTRUCTION, /Do not return JSON as text/);
+	assert.match(CLASSIFIER_DETAILED_INSTRUCTION, /If you cannot call tools, return only one JSON object and nothing else/);
 	assert.match(CLASSIFIER_DETAILED_INSTRUCTION, /allow: allow, explicit_intent, or none/);
 	assert.match(CLASSIFIER_DETAILED_INSTRUCTION, /block: hard_deny, soft_deny, or none/);
+	assert.doesNotMatch(CLASSIFIER_DETAILED_INSTRUCTION, /Do not return JSON as text/);
 	assert.match(JSON.stringify(calls[1]?.messages), /never soft_deny/);
 	assert.deepEqual(attempts.map((attempt) => attempt.stage), ["fast", "detailed", "detailed"]);
 	assert.equal(attempts[0]?.response?.text, " 1\n");
@@ -1073,6 +1118,96 @@ test("classifyWithRetry omits the timeout when not configured", async () => {
 	assert.equal(Object.hasOwn(calls[0] ?? {}, "timeoutMs"), false);
 });
 
+test("classifyInStages ignores reasoning before the fast-stage digit", async () => {
+	const raw = "<think reason=\"policy\">hidden</think>\n\t0\n";
+	const message = assistantWith(raw);
+	message.content.unshift({ type: "thinking", thinking: "1" });
+	message.content.unshift({ type: "reasoning", reasoning: "block it" } as never);
+	const attempts: ClassifierIoAttempt[] = [];
+	const { fn, calls } = fakeComplete([message]);
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{
+			sessionId: "pi-automode:test-session",
+			reasoningLevel: "high",
+			onAttempt: (attempt) => attempts.push(attempt),
+		},
+	);
+
+	assert.equal(decision.decision, "allow");
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0]?.reasoning, "high");
+	assert.equal(attempts[0]?.response?.text, raw);
+});
+
+test("classifyInStages treats a fast-stage 1 beside reasoning as review", async () => {
+	const raw = "<THINK>a</THINK>\n<think>b</think>1";
+	const { fn, calls } = fakeComplete([
+		{
+			...assistantWith(raw),
+			content: [
+				{ type: "thinking", thinking: "0" },
+				{ type: "text", text: raw },
+			],
+		},
+		assistantWithDecision(),
+	]);
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session" },
+	);
+
+	assert.equal(decision.decision, "allow");
+	assert.equal(calls.length, 2);
+	assert.equal(calls[0]?.reasoning, undefined);
+});
+
+test("classifyInStages fails closed when fast-stage reasoning hides the digit or leaves extra text", async () => {
+	for (const text of [
+		"<think>0</think>",
+		"<think>safe</think>0 because safe",
+		"<think>reasoning\n0",
+		"0<think>still visible</think>1",
+		"</think>0",
+		"0<think>note</think> extra",
+	]) {
+		const { fn, calls } = fakeComplete([assistantWith(text)]);
+		const decision = await classifyInStages(
+			fn,
+			classifierWithContext(),
+			stagedPrompt(),
+			undefined,
+			{ sessionId: "pi-automode:test-session" },
+		);
+
+		assert.equal(decision.decision, "block", text);
+		assert.match(decision.reason, /fast classifier response/i);
+		assert.equal(calls.length, 1);
+	}
+});
+
+test("classifyInStages accepts a fast-stage digit wrapped only by a think tag", async () => {
+	for (const text of ["0<think>note</think>", "<think>note</think>0", "  <think></think>\n0\n"]) {
+		const { fn, calls } = fakeComplete([assistantWith(text)]);
+		const decision = await classifyInStages(
+			fn,
+			classifierWithContext(),
+			stagedPrompt(),
+			undefined,
+			{ sessionId: "pi-automode:test-session" },
+		);
+
+		assert.equal(decision.decision, "allow", text);
+		assert.equal(calls.length, 1);
+	}
+});
+
 test("classifyInStages fails closed on malformed fast-stage output", async () => {
 	const { fn, calls } = fakeComplete([assistantWith("0 because safe")]);
 	const decision = await classifyInStages(
@@ -1177,10 +1312,38 @@ test("classifyWithRetry forwards an explicitly configured temperature", async ()
 	assert.equal(calls[0]?.temperature, 0);
 });
 
-test("classifyWithRetry rejects assistant JSON text and accepts a later decision tool call", async () => {
+test("classifyWithRetry accepts one JSON object on a text stop", async () => {
+	const text = `\n${JSON.stringify({
+		decision: "block",
+		tier: "soft_deny",
+		reason: "external code",
+	})}\n`;
+	const message = assistantWith(text);
+	message.content.unshift({ type: "thinking", thinking: JSON.stringify(VALID_ALLOW) });
+	message.content.push({ type: "reasoning", reasoning: "hidden" } as never);
+	const attempts: ClassifierIoAttempt[] = [];
+	const { fn, calls } = fakeComplete([message]);
+	const decision = await classifyWithRetry(
+		fn,
+		classifierWithContext(),
+		{ systemPrompt: "s", messages: [] },
+		undefined,
+		{ onAttempt: (attempt) => attempts.push(attempt) },
+	);
+
+	assert.equal(decision.decision, "block");
+	assert.equal(decision.tier, "soft_deny");
+	assert.equal(decision.reason, "external code");
+	assert.equal(calls.length, 1);
+	assert.equal(attempts[0]?.parsed?.tier, "soft_deny");
+	assert.equal(attempts[0]?.response?.text, text);
+});
+
+test("classifyWithRetry retries fenced or surrounded JSON and keeps the fail-closed reason", async () => {
+	const fenced = `\`\`\`json\n${JSON.stringify(VALID_ALLOW)}\n\`\`\``;
 	const { fn, calls } = fakeComplete([
-		assistantWith(JSON.stringify(VALID_ALLOW)),
-		assistantWithDecision(),
+		assistantWith(fenced),
+		assistantWith(`The action is safe. ${JSON.stringify(VALID_ALLOW)}`),
 	]);
 	const decision = await classifyWithRetry(
 		fn,
@@ -1188,7 +1351,10 @@ test("classifyWithRetry rejects assistant JSON text and accepts a later decision
 		{ systemPrompt: "s", messages: [] },
 		undefined,
 	);
-	assert.equal(decision.decision, "allow");
+
+	assert.equal(decision.decision, "block");
+	assert.match(decision.reason, /valid classifier decision tool call/);
+	assert.match(decision.reason, /fails closed/);
 	assert.equal(calls.length, 2);
 });
 
@@ -1268,6 +1434,107 @@ test("classifyWithRetry rejects JSON text even with stopReason toolUse", async (
 
 	assert.equal(decision.decision, "allow");
 	assert.equal(calls.length, 2);
+});
+
+test("classifyWithRetry does not fall through from an invalid toolUse stop to JSON text", async () => {
+	const message = assistantWithDecision(VALID_ALLOW, {
+		text: JSON.stringify({ decision: "block", tier: "hard_deny", reason: "should not win" }),
+	});
+	const { fn, calls } = fakeComplete([
+		message,
+		assistantWithDecision({ decision: "block", tier: "soft_deny", reason: "retry" }),
+	]);
+	const decision = await classifyWithRetry(
+		fn,
+		classifierWithContext(),
+		{ systemPrompt: "s", messages: [] },
+		undefined,
+	);
+
+	assert.equal(decision.decision, "block");
+	assert.equal(decision.reason, "retry");
+	assert.equal(calls.length, 2);
+});
+
+test("classifyWithRetry does not accept a truncated JSON decision", async () => {
+	const { fn, calls } = fakeComplete([
+		assistantWith(JSON.stringify(VALID_ALLOW), "length"),
+		assistantWithDecision({ decision: "block", tier: "none", reason: "retry" }),
+	]);
+	const decision = await classifyWithRetry(
+		fn,
+		classifierWithContext(),
+		{ systemPrompt: "s", messages: [] },
+		undefined,
+	);
+
+	assert.equal(decision.decision, "block");
+	assert.equal(decision.reason, "retry");
+	assert.equal(calls.length, 2);
+});
+
+test("classifyWithRetry does not accept JSON text mixed with a tool call", async () => {
+	const mixed = assistantWithDecision(VALID_ALLOW, {
+		stopReason: "stop",
+		text: JSON.stringify(VALID_ALLOW),
+	});
+	const { fn, calls } = fakeComplete([
+		mixed,
+		assistantWithDecision({ decision: "block", tier: "none", reason: "retry" }),
+	]);
+	const decision = await classifyWithRetry(
+		fn,
+		classifierWithContext(),
+		{ systemPrompt: "s", messages: [] },
+		undefined,
+	);
+
+	assert.equal(decision.decision, "block");
+	assert.equal(decision.reason, "retry");
+	assert.equal(calls.length, 2);
+});
+
+test("classifyWithRetry does not read a decision from a reasoning block", async () => {
+	const hidden = assistantWith("");
+	hidden.content = [{ type: "thinking", thinking: JSON.stringify(VALID_ALLOW) }];
+	const { fn, calls } = fakeComplete([
+		hidden,
+		assistantWithDecision({ decision: "block", tier: "none", reason: "retry" }),
+	]);
+	const decision = await classifyWithRetry(
+		fn,
+		classifierWithContext(),
+		{ systemPrompt: "s", messages: [] },
+		undefined,
+	);
+
+	assert.equal(decision.decision, "block");
+	assert.equal(decision.reason, "retry");
+	assert.equal(calls.length, 2);
+});
+
+test("classifyInStages accepts a detailed JSON text decision", async () => {
+	const { fn, calls } = fakeComplete([
+		assistantWith("1"),
+		assistantWith(JSON.stringify({
+			decision: "block",
+			tier: "hard_deny",
+			reason: "credential exposure",
+		})),
+	]);
+	const decision = await classifyInStages(
+		fn,
+		classifierWithContext(),
+		stagedPrompt(),
+		undefined,
+		{ sessionId: "pi-automode:test-session" },
+	);
+
+	assert.equal(decision.decision, "block");
+	assert.equal(decision.tier, "hard_deny");
+	assert.equal(decision.reason, "credential exposure");
+	assert.equal(calls.length, 2);
+	assert.equal(calls[1]?.tools !== undefined, true);
 });
 
 test("classifyWithRetry fails closed when every attempt lacks a valid decision tool call", async () => {

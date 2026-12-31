@@ -280,7 +280,7 @@ The tool has these arguments:
 
 The schema requires all three fields and permits no additional fields. Pi AI requests JSON Schema constrained sampling with `strict: "prefer"`.
 
-A provider that supports strict tool sampling enforces the schema during generation. Other providers can return a normal tool call, which pi-automode validates locally.
+A provider that supports strict tool sampling enforces the schema during generation. Other providers can return a normal tool call, which pi-automode validates locally. A model that cannot call tools can instead stop with one JSON object and no other visible text. That object uses the same fields and rules.
 
 An `allow` decision can use `allow`, `explicit_intent`, or `none`. A `block` decision can use `hard_deny`, `soft_deny`, or `none`.
 
@@ -352,29 +352,29 @@ No classifier model/API key available; auto mode fails closed.
 
 Classifier calls use `ctx.signal`, a stable classifier-specific session ID, and `cacheRetention: "short"`. They do not set a temperature because some providers reject it. The calls use provider defaults instead. Providers without cache affinity ignore that option.
 
-The detailed request does not use provider-specific forced tool selection. Its instruction requires exactly one `classifier_decision` call. Missing or invalid calls fail closed.
+The detailed request does not use provider-specific forced tool selection. Its instruction asks for one `classifier_decision` call, or one JSON object when the model cannot call tools. Missing or invalid output fails closed.
 
 `autoMode.classifierTimeoutMs` limits each fast-stage and detailed-stage request. The default is 20000 ms.
 
 If a request exceeds its budget, pi-automode aborts it and tries the next configured fallback. With no fallback left, it blocks the action. The timeout applies to each request, not the complete chain. User cancellation stops classification without fallback.
 
-The fast stage requires one visible digit and uses `maxTokens: 512`. Reasoning models can use hidden tokens before they emit the digit.
+The fast stage requires one visible digit and uses `maxTokens: 512`. Reasoning models can use hidden tokens before they emit the digit. Pi-automode ignores reasoning content blocks and `<think>` tags before checking the digit.
 
-Extra visible content fails fast-stage parsing. Detailed review uses `maxTokens: 1200`. It can retry once after a missing, invalid, or truncated decision tool call.
+Extra visible content fails fast-stage parsing. Detailed review uses `maxTokens: 1200`. It can retry once after a missing, invalid, or truncated decision.
 
 ## Parsing the classifier result
 
-The fast-stage parser requires `stopReason: "stop"`. It removes surrounding whitespace and accepts only `0` or `1`.
+The fast-stage parser requires `stopReason: "stop"`. It ignores reasoning content blocks and `<think>` tags, removes surrounding whitespace, and accepts only `0` or `1`.
 
-Empty responses, additional content, malformed output, and non-stop responses block immediately, except that provider error or aborted responses can trigger infrastructure fallback. Observability logs preserve the untrimmed model response.
+Empty responses, additional visible content, malformed output, and non-stop responses block immediately, except that provider error or aborted responses can trigger infrastructure fallback. Observability logs preserve the untrimmed model response.
 
-The detailed parser requires `stopReason: "toolUse"` and exactly one `classifier_decision` call. The response must not contain non-empty visible text.
+The detailed parser accepts two shapes. A `toolUse` stop must contain exactly one `classifier_decision` call and no non-empty visible text. Pi-automode parses that stop only as a tool call. A normal text stop must contain one JSON object and nothing else.
 
-The arguments must contain exactly `decision`, `tier`, and `reason`. Each value must have the required type and an allowed enum value.
+Both shapes must use exactly `decision`, `tier`, and `reason`. Each value must have the required type and an allowed enum value.
 
-The parser also checks the decision and tier combination. It rejects extra fields, unknown tiers, contradictory combinations, and empty reasons.
+The parser also checks the decision and tier combination. It rejects Markdown fences, prose around the object, extra fields, unknown tiers, contradictory combinations, and empty reasons. Any other shape fails closed.
 
-A response with `stopReason: "length"` can cause one retry. A missing or invalid decision tool call also can cause one retry.
+A response with `stopReason: "length"` can cause one retry. A missing or invalid decision also can cause one retry.
 
 A truncated or invalid response cannot authorize an action. Error and provider-aborted responses trigger infrastructure fallback when configured. Parent cancellation stops classification.
 
