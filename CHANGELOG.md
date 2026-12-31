@@ -8,6 +8,10 @@ All notable changes to this project are documented in this file.
 
 - **Classifier fallback models** — Configure `classifierFallbackModels` to try models in order after infrastructure failures. Each action starts with the primary model. Valid decisions, invalid output, and user cancellation do not trigger fallback. Status and local logs report model attempts. (#83)
 
+## Bug fixes
+
+- **Provider-agnostic classifier decisions** — Accept one JSON object as a detailed-stage text stop, and ignore reasoning blocks before the fast-stage digit check. Keep the tool-call path and fail-closed rules.
+
 ## [1.18.0] - 2026-11-11
 
 ## Bug fixes
